@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -9,7 +10,8 @@ from google.genai import types
 
 # ===================== 설정 =====================
 CHANNEL_ID = "UChlv4GSd7OQl3js-jkLOnFA"  # 삼프로TV 3PROTV 채널 ID
-MODEL = "gemini-3.8-flash"  # 모델 이름 오류가 나면 최신 flash 모델 이름으로 변경
+# 앞의 모델이 혼잡하면 다음 모델로 자동으로 넘어갑니다. 모델 이름 오류가 나면 최신 flash 이름으로 변경
+MODELS = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"]
 # ================================================
 
 st.set_page_config(page_title="삼프로TV 설명기", page_icon="📺", layout="centered")
@@ -86,16 +88,28 @@ def explain_video(_api_key, video_id, detail):
         "영상에서 실제로 말한 내용만 쓰고, 확실하지 않은 것은 추측하지 마세요."
     )
 
-    response = client.models.generate_content(
-        model=MODEL,
-        contents=types.Content(
-            parts=[
-                types.Part(file_data=types.FileData(file_uri=url)),
-                types.Part(text=prompt),
-            ]
-        ),
+    contents = types.Content(
+        parts=[
+            types.Part(file_data=types.FileData(file_uri=url)),
+            types.Part(text=prompt),
+        ]
     )
-    return response.text
+
+    last_error = None
+    for model in MODELS:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(model=model, contents=contents)
+                return response.text
+            except Exception as e:
+                last_error = e
+                msg = str(e)
+                busy = any(k in msg for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
+                if busy and attempt == 0:
+                    time.sleep(4)  # 잠깐 쉬고 같은 모델로 한 번 더
+                    continue
+                break  # 다음 모델로
+    raise last_error
 
 
 def run_explain(video_id, detail):
