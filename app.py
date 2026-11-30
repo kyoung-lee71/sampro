@@ -217,7 +217,8 @@ def call_model(client, model, url, prompt, optimized, minutes, transcript):
         parts = [
             types.Part(
                 text=prompt
-                + "\n\n아래는 영상의 자막(자동 생성이라 오타가 있을 수 있음)입니다.\n\n"
+                + "\n\n아래는 영상의 자막입니다. 자동 생성이라 오타가 있을 수 있고 화자 구분이 없으니, "
+                "문맥으로 화자를 추정하되 불확실하면 '화자 미상'으로 표시하세요.\n\n"
                 + transcript
             )
         ]
@@ -273,19 +274,30 @@ def explain_video(_api_key, video_id, detail, speed, minutes):
     url = f"https://www.youtube.com/watch?v={video_id}"
 
     if detail == "짧게":
-        guide = "전체를 10줄 이내로 짧게 정리해 주세요."
+        prompt = (
+            "이 유튜브 영상의 내용을 한국어로 10줄 이내로 요약해 주세요.\n"
+            "단, 출연자의 핵심 주장과 그렇게 말한 의도는 반드시 포함하세요.\n"
+            "영상에서 실제로 말한 내용만 쓰고 추측하지 마세요."
+        )
     else:
-        guide = "주제별로 나누어 자세히 정리해 주세요."
-
-    prompt = (
-        "이 유튜브 영상의 내용을 한국어로 설명해 주세요.\n"
-        f"{guide}\n"
-        "형식:\n"
-        "1) 한 줄 요약\n"
-        "2) 핵심 내용 (불릿)\n"
-        "3) 언급된 종목, 지표, 수치가 있으면 정리\n"
-        "영상에서 실제로 말한 내용만 쓰고, 확실하지 않은 것은 추측하지 마세요."
-    )
+        prompt = (
+            "이 유튜브 영상의 내용을 한국어로 매우 자세하게 정리해 주세요.\n"
+            "가장 중요한 목표는 출연자의 발언 의도가 독자에게 잘 전달되는 것입니다.\n"
+            "분량 제한은 없습니다. 영상이 길수록 더 길게 쓰고, 중요한 발언을 생략하지 마세요.\n\n"
+            "형식:\n"
+            "1) 영상 개요: 주제, 출연자(알 수 있으면 이름·직함·역할), 전체 분위기\n"
+            "2) 시간 흐름에 따른 주제별 상세 정리. 주제마다 소제목을 달고 아래 세 가지를 씁니다.\n"
+            "   - 무엇을 말했는가: 누가 어떤 주장을 했는지, 구체적인 수치·종목·사례 포함\n"
+            "   - 왜 그렇게 말했는가: 근거와 논리의 흐름\n"
+            "   - 발언의 의도와 뉘앙스: 경고, 낙관, 반박, 조언, 우려, 농담 등\n"
+            "3) 출연자 간 의견 차이, 주고받은 질문과 답변\n"
+            "4) 영상 전체의 결론과, 출연자가 시청자에게 전하고 싶은 핵심 메시지\n"
+            "5) 언급된 종목·지표·수치 정리 (표)\n\n"
+            "규칙:\n"
+            "- 출연자가 직접 말한 내용과 당신의 해석을 구분하세요. 의도에 대한 해석은 '~로 보입니다'처럼 표시하세요.\n"
+            "- 영상에 없는 내용을 추가하거나 추측하지 마세요.\n"
+            "- 당신 자신의 투자 의견은 덧붙이지 마세요."
+        )
 
     if speed == "꼼꼼하게":
         text, usage = run_models(client, MODELS_CAREFUL, [False], url, prompt, minutes, None)
@@ -323,7 +335,7 @@ def run_explain(video_id, detail, speed, minutes):
 
 col1, col2 = st.columns(2)
 with col1:
-    detail = st.radio("설명 길이", ["짧게", "자세히"], horizontal=True)
+    detail = st.radio("설명 길이", ["짧게", "자세히"], index=1, horizontal=True)
 with col2:
     speed = st.radio("분석 속도", ["빠르게", "꼼꼼하게"], horizontal=True)
 st.caption("빠르게: 자막이 있으면 글자로, 없으면 음성 위주로 분석 / 꼼꼼하게: 화면까지 전부 분석")
