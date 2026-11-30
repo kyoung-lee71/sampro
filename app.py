@@ -3,6 +3,8 @@ import re
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 from google import genai
@@ -21,7 +23,16 @@ MODELS_CAREFUL = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"]
 # 빠르게: 가벼운 모델 먼저 (이름이 없으면 자동으로 다음 모델로 넘어감)
 MODELS_FAST = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.7-flash"]
 FAST_FPS = 0.05  # 빠르게 모드: 20초에 화면 1장만 확인 (사실상 음성 위주)
+
+# --- 사용량 표시용 ---
+# 하루 토큰 한도: 구글이 문서에 일괄 숫자를 공개하지 않습니다.
+# aistudio.google.com/rate-limit 에서 내 한도를 확인해 숫자를 넣으면 비율이 표시됩니다. (0이면 비율 생략)
+DAILY_TOKEN_LIMIT = 0
+FREE_YOUTUBE_HOURS = 8  # 무료 사용자의 하루 유튜브 영상 분석 한도(시간) - 구글 문서 기준
 # ================================================
+
+PACIFIC = ZoneInfo("America/Los_Angeles")  # 구글 하루 한도는 미국 태평양 시간 자정에 리셋
+KST = ZoneInfo("Asia/Seoul")
 
 st.set_page_config(page_title="유튜브 영상 설명기", page_icon="📺", layout="centered")
 st.title("📺 유튜브 영상 설명기")
@@ -52,7 +63,106 @@ if not api_key:
     st.error("GEMINI_API_KEY가 설정되지 않았습니다. Streamlit 앱 설정의 Secrets에 추가해 주세요.")
     st.stop()
 
+usage_box = st.container()  # 사용량 표시 자리 (맨 아래에서 채웁니다)
 
+
+# ====================== 사용량 집계 ======================
+@st.cache_resource
+def get_tally():
+    """서버 메모리에 오늘 사용량을 모아 둡니다. (앱이 재시작되면 0부터 다시 시작)"""
+    return {"day": None, "tokens": 0, "video_sec": 0.0, "calls": 0}
+
+
+def add_usage(usage, count_video):
+    t = get_tally()
+    today = datetime.now(PACIFIC).date()
+    if t["day"] != today:  # 태평양 시간 기준 날짜가 바뀌면 오늘 집계를 0으로
+        t["day"] = today
+        t["tokens"] = 0
+        t["video_sec"] = 0.0
+    t["tokens"] += usage["total"]
+    if count_video:
+        t["video_sec"] += usage["audio_sec"]
+    t["calls"] += 1  # 실제로 구글에 요청한 횟수 (저장된 결과 재사용 여부 판별용)
+
+
+def read_usage(response):
+    """응답에서 토큰 사용량을 읽습니다."""
+    out = {"in": 0, "out": 0, "total": 0, "audio_sec": 0.0}
+    u = getattr(response, "usage_metadata", None)
+    if not u:
+        return out
+    out["in"] = u.prompt_token_count or 0
+    out["out"] = (u.candidates_token_count or 0) + (getattr(u, "thoughts_token_count", 0) or 0)
+    out["total"] = u.total_token_count or (out["in"] + out["out"])
+    for d in getattr(u, "prompt_tokens_details", None) or []:
+        if "AUDIO" in str(d.modality).upper():
+            out["audio_sec"] += (d.token_count or 0) / 25  # 소리는 초당 25토큰
+    return out
+
+
+def time_to_reset():
+    """다음 태평양 시간 자정까지 남은 시간과, 그 순간의 한국 시각."""
+    now = datetime.now(PACIFIC)
+    nxt = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    remain = nxt.astimezone(timezone.utc) - now.astimezone(timezone.utc)
+    return remain, nxt.astimezone(KST)
+
+
+def fmt_remain(remain):
+    minutes = int(remain.total_seconds() // 60)
+    return f"{minutes // 60}시간 {minutes % 60}분"
+
+
+def render_usage(box):
+    t = get_tally()
+    today = datetime.now(PACIFIC).date()
+    tokens_today = t["tokens"] if t["day"] == today else 0
+    video_sec = t["video_sec"] if t["day"] == today else 0.0
+    remain, reset_kst = time_to_reset()
+    last = st.session_state.get("last")
+
+    with box:
+        with st.expander(f"📊 Gemini 사용량 · 리셋까지 {fmt_remain(remain)}", expanded=bool(last)):
+            if last and last["cached"]:
+                st.caption("방금 결과는 저장된 결과를 다시 보여준 것이라 토큰을 쓰지 않았어요.")
+            elif last:
+                u = last["usage"]
+                c1, c2, c3 = st.columns(3)
+                c1.metric("입력 토큰", f"{u['in']:,}")
+                c2.metric("출력 토큰", f"{u['out']:,}")
+                c3.metric("이번 합계", f"{u['total']:,}")
+            else:
+                st.caption("아직 분석 기록이 없어요.")
+
+            st.write(f"오늘 누적 토큰 (이 앱 기준): **{tokens_today:,}**")
+            if DAILY_TOKEN_LIMIT > 0:
+                ratio = tokens_today / DAILY_TOKEN_LIMIT
+                st.progress(
+                    min(ratio, 1.0),
+                    text=f"토큰 {ratio * 100:.1f}% 사용 ({tokens_today:,} / {DAILY_TOKEN_LIMIT:,})",
+                )
+            else:
+                st.caption(
+                    "토큰 한도 비율을 보려면 aistudio.google.com/rate-limit 에서 "
+                    "내 한도를 확인해 app.py의 DAILY_TOKEN_LIMIT에 숫자를 넣어 주세요."
+                )
+
+            hours = video_sec / 3600
+            vratio = hours / FREE_YOUTUBE_HOURS
+            st.progress(
+                min(vratio, 1.0),
+                text=f"영상 분석 {hours:.2f}시간 / 하루 {FREE_YOUTUBE_HOURS}시간 ({vratio * 100:.1f}%)",
+            )
+            st.caption(
+                f"하루 한도는 미국 태평양 시간 자정(한국시간 {reset_kst:%m월 %d일 %H:%M})에 "
+                f"리셋됩니다. 남은 시간: {fmt_remain(remain)}\n\n"
+                "이 숫자는 이 앱에서 쓴 양만 센 추정치입니다(앱이 재시작되면 0으로 돌아가요). "
+                "정확한 사용량은 aistudio.google.com/rate-limit 에서 확인하세요."
+            )
+
+
+# ====================== 영상 목록 / 분석 ======================
 @st.cache_data(ttl=600, show_spinner=False)
 def get_videos():
     """유튜브 RSS로 최신 영상 제목/ID를 가져옵니다 (최신 약 15개)."""
@@ -102,7 +212,7 @@ def is_busy(error):
 
 
 def call_model(client, model, url, prompt, optimized, minutes, transcript):
-    """모델 한 번 호출. transcript가 있으면 글자만, 없으면 영상(음성)을 분석합니다."""
+    """모델 한 번 호출. (설명 글, 토큰 사용량)을 돌려줍니다."""
     if transcript:
         parts = [
             types.Part(
@@ -132,7 +242,7 @@ def call_model(client, model, url, prompt, optimized, minutes, transcript):
     response = client.models.generate_content(
         model=model, contents=types.Content(parts=parts), config=config
     )
-    return response.text
+    return response.text, read_usage(response)
 
 
 def run_models(client, models, modes, url, prompt, minutes, transcript):
@@ -158,7 +268,7 @@ def run_models(client, models, modes, url, prompt, minutes, transcript):
 
 @st.cache_data(show_spinner=False)
 def explain_video(_api_key, video_id, detail, speed, minutes):
-    """(설명 글, 분석 방식) 을 돌려줍니다."""
+    """(설명 글, 분석 방식, 토큰 사용량)을 돌려줍니다. 이 함수는 저장된 결과가 없을 때만 실행됩니다."""
     client = genai.Client(api_key=_api_key)
     url = f"https://www.youtube.com/watch?v={video_id}"
 
@@ -178,25 +288,33 @@ def explain_video(_api_key, video_id, detail, speed, minutes):
     )
 
     if speed == "꼼꼼하게":
-        text = run_models(client, MODELS_CAREFUL, [False], url, prompt, minutes, None)
-        return text, "영상 전체 분석"
+        text, usage = run_models(client, MODELS_CAREFUL, [False], url, prompt, minutes, None)
+        add_usage(usage, count_video=True)
+        return text, "영상 전체 분석", usage
 
     # 빠르게: 자막이 있으면 글자만으로, 없으면 음성 위주로 분석
     transcript = get_transcript(video_id, minutes)
     if transcript:
         try:
-            text = run_models(client, MODELS_FAST, [True, False], url, prompt, minutes, transcript)
-            return text, "자막 글자 기반 (가장 빠름)"
+            text, usage = run_models(
+                client, MODELS_FAST, [True, False], url, prompt, minutes, transcript
+            )
+            add_usage(usage, count_video=False)  # 글자만 보냈으니 영상 시간은 세지 않음
+            return text, "자막 글자 기반 (가장 빠름)", usage
         except Exception:
             pass  # 자막 방식이 실패하면 아래 음성 위주 분석으로
-    text = run_models(client, MODELS_FAST, [True, False], url, prompt, minutes, None)
-    return text, "음성 위주 영상 분석"
+    text, usage = run_models(client, MODELS_FAST, [True, False], url, prompt, minutes, None)
+    add_usage(usage, count_video=True)
+    return text, "음성 위주 영상 분석", usage
 
 
 def run_explain(video_id, detail, speed, minutes):
     try:
+        calls_before = get_tally()["calls"]
         with st.spinner("분석하는 중... (긴 영상은 몇 분 걸릴 수 있어요)"):
-            text, source = explain_video(api_key, video_id, detail, speed, minutes)
+            text, source, usage = explain_video(api_key, video_id, detail, speed, minutes)
+        cached = get_tally()["calls"] == calls_before  # 요청 횟수가 안 늘었으면 저장된 결과
+        st.session_state["last"] = {"usage": usage, "cached": cached}
         st.caption(f"분석 방식: {source}")
         st.markdown(text)
     except Exception as e:
@@ -237,3 +355,6 @@ with st.expander("다른 유튜브 영상 주소로 설명받기", expanded=not 
             run_explain(m.group(1), detail, speed, int(minutes))
         else:
             st.error("유튜브 영상 주소를 찾지 못했습니다.")
+
+# ---------- 사용량 표시 (분석이 끝난 뒤의 최신 숫자로 맨 위 자리에 그림) ----------
+render_usage(usage_box)
